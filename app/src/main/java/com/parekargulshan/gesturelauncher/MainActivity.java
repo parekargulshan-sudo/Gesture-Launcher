@@ -25,6 +25,8 @@ public class MainActivity extends Activity {
         if (getIntent().getBooleanExtra("open_pad", false)) showPad();
     }
 
+    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); if (intent.getBooleanExtra("open_pad", false)) showPad(); }
+
     void buildUi() {
         root = new LinearLayout(this); root.setOrientation(1); root.setPadding(22,24,22,18);
         root.setBackgroundColor(Color.rgb(17,24,39));
