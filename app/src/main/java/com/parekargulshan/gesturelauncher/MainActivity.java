@@ -1,114 +1,218 @@
 package com.parekargulshan.gesturelauncher;
 
-import android.app.*;
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.content.*;
+import android.os.SystemClock;
 import android.graphics.Color;
-import android.net.Uri;
-import android.provider.Settings;
-import android.view.*;
+import android.view.Gravity;
 import android.widget.*;
-import java.util.*;
+import androidx.annotation.NonNull;
+import androidx.camera.core.*;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.view.PreviewView;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.mediapipe.framework.image.MPImage;
+import com.google.mediapipe.framework.image.MediaImageBuilder;
+import com.google.mediapipe.tasks.core.BaseOptions;
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions;
+import com.google.mediapipe.tasks.vision.core.RunningMode;
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult;
 import org.json.JSONObject;
+import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    LinearLayout root;
-    final Map<String,String> mappings = new LinkedHashMap<>();
-    final String PREF = "gesture_map";
+    private static final int CAMERA_PERMISSION = 41;
+    private final String[] gestureNames = {"Fist (0)", "1 finger", "2 fingers", "3 fingers", "4 fingers", "5 fingers"};
+    private final Map<Integer,String> mappings = new LinkedHashMap<>();
+    private final Map<Integer,String> appLabels = new HashMap<>();
+    private final String PREF = "gesture_settings";
+    private LinearLayout root;
+    private PreviewView preview;
+    private TextView status;
+    private HandLandmarker landmarker;
+    private ExecutorService cameraExecutor;
+    private long lastTrigger = 0, stableSince = 0;
+    private int candidate = -1;
+    private boolean triggered = false, cameraStarted = false;
 
-    @Override public void onCreate(Bundle b) {
-        super.onCreate(b);
-        getWindow().setStatusBarColor(Color.rgb(17,24,39));
-        getWindow().setNavigationBarColor(Color.rgb(17,24,39));
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setStatusBarColor(Color.rgb(15,23,42));
+        getWindow().setNavigationBarColor(Color.rgb(15,23,42));
         loadMappings();
+        cameraExecutor = Executors.newSingleThreadExecutor();
         buildUi();
-        if (getIntent().getBooleanExtra("open_pad", false)) showPad();
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera();
+        else ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, CAMERA_PERMISSION);
     }
 
-    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); if (intent.getBooleanExtra("open_pad", false)) showPad(); }
-
-    void buildUi() {
-        root = new LinearLayout(this); root.setOrientation(1); root.setPadding(22,24,22,18);
-        root.setBackgroundColor(Color.rgb(17,24,39));
-        TextView title = label("Gesture Launcher",27,true); root.addView(title);
-        TextView sub = label("Draw a letter. Choose the app you want to open.",15,false);
-        sub.setTextColor(Color.LTGRAY); root.addView(sub);
-        Button draw = button("Open drawing pad"); draw.setOnClickListener(v -> showPad()); root.addView(draw);
-        Button overlay = button("Enable / disable floating button");
-        overlay.setOnClickListener(v -> toggleOverlay()); root.addView(overlay);
-        Button manage = button("Manage gesture mappings");
-        manage.setOnClickListener(v -> manageMappings()); root.addView(manage);
-        TextView info = label("\nHow to use\n1. Enable the floating button.\n2. Tap the bubble from any screen.\n3. Draw a letter in the pad.\n4. Select the matching app.\n\nWorks offline. Android requires 'Display over other apps' permission for the floating button.",15,false);
-        info.setTextColor(Color.rgb(209,213,219)); root.addView(info);
+    private void buildUi() {
+        root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(18,14,18,14); root.setBackgroundColor(Color.rgb(15,23,42));
+        TextView title = text("Gesture Launcher",25,true); root.addView(title);
+        TextView help = text("Show your hand to the front camera. Assign each finger count to an installed app.",14,false);
+        help.setTextColor(Color.LTGRAY); root.addView(help);
+        preview = new PreviewView(this); preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
+        LinearLayout.LayoutParams cameraParams = new LinearLayout.LayoutParams(-1,0,1);
+        cameraParams.setMargins(0,12,0,10); root.addView(preview,cameraParams);
+        status = text("Starting camera…",16,true); status.setGravity(Gravity.CENTER); root.addView(status);
+        Button manage = button("Configure gesture → app mappings"); manage.setOnClickListener(v -> manageMappings()); root.addView(manage);
+        Button stop = button("Pause camera detection"); stop.setOnClickListener(v -> { stopCamera(); status.setText("Detection paused. Reopen the app or restart camera."); }); root.addView(stop);
+        TextView saved = text("Saved mappings appear below. Detection works only while this screen is open.",12,false);
+        saved.setTextColor(Color.LTGRAY); root.addView(saved);
         setContentView(root);
+        refreshMappingSummary();
     }
 
-    TextView label(String s,int size,boolean bold){ TextView t=new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(Color.WHITE); if(bold)t.setTypeface(null,1); t.setPadding(0,9,0,9); return t; }
-    Button button(String s){ Button b=new Button(this); b.setText(s); b.setAllCaps(false); return b; }
-
-    void showPad() {
-        LinearLayout box = new LinearLayout(this); box.setOrientation(1); box.setPadding(18,18,18,18); box.setBackgroundColor(Color.rgb(31,41,55));
-        box.addView(label("Draw one letter",22,true));
-        GesturePad pad = new GesturePad(this); LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(-1,0,1); pp.setMargins(0,10,0,10); box.addView(pad,pp);
-        box.addView(label("Draw slowly and use most of the pad area.",13,false));
-        LinearLayout row=new LinearLayout(this);
-        Button clear=button("Clear"); clear.setOnClickListener(v->pad.clear()); row.addView(clear,new LinearLayout.LayoutParams(0,-2,1));
-        Button match=button("Find apps"); row.addView(match,new LinearLayout.LayoutParams(0,-2,1));
-        box.addView(row);
-        AlertDialog dialog=new AlertDialog.Builder(this).setView(box).setNegativeButton("Close",null).create();
-        match.setOnClickListener(v->findMatches(pad));
-        dialog.show();
+    private TextView text(String value,int size,boolean bold) {
+        TextView t=new TextView(this); t.setText(value); t.setTextSize(size); t.setTextColor(Color.WHITE);
+        if(bold)t.setTypeface(null,1); t.setPadding(0,7,0,7); return t;
     }
+    private Button button(String value) { Button b=new Button(this); b.setText(value); b.setAllCaps(false); return b; }
 
-    void findMatches(GesturePad pad) {
-        char letter=pad.guess();
-        if(letter=='?'){ Toast.makeText(this,"Please draw a clearer letter.",Toast.LENGTH_SHORT).show(); return; }
-        ArrayList<AppInfo> all=getApps(), matches=new ArrayList<>();
-        String wanted=mappings.get(String.valueOf(letter));
-        for(AppInfo a:all) if(wanted!=null && !wanted.isEmpty() && a.pkg.equals(wanted)) matches.add(a);
-        for(AppInfo a:all) if(a.label.toLowerCase(Locale.ROOT).startsWith(String.valueOf(letter).toLowerCase(Locale.ROOT)) && !matches.contains(a)) matches.add(a);
-        if(matches.isEmpty()) for(AppInfo a:all) if(a.label.toLowerCase(Locale.ROOT).contains(String.valueOf(letter).toLowerCase(Locale.ROOT))) matches.add(a);
-        if(matches.isEmpty()){ Toast.makeText(this,"No installed app matched '"+letter+"'. Add a mapping.",Toast.LENGTH_LONG).show(); return; }
-        String[] names=new String[matches.size()]; for(int i=0;i<names.length;i++) names[i]=matches.get(i).label;
-        new AlertDialog.Builder(this).setTitle("Gesture '"+letter+"' — choose an app").setItems(names,(d,w)->launch(matches.get(w).pkg)).setNegativeButton("Cancel",null).show();
-    }
-
-    static class AppInfo { String label,pkg; AppInfo(String l,String p){label=l;pkg=p;} }
-    ArrayList<AppInfo> getApps(){
-        ArrayList<AppInfo> list=new ArrayList<>();
-        Intent i=new Intent(Intent.ACTION_MAIN); i.addCategory(Intent.CATEGORY_LAUNCHER);
-        for(android.content.pm.ResolveInfo ri:getPackageManager().queryIntentActivities(i,0)){
-            String pkg=ri.activityInfo.packageName;
-            if(!pkg.equals(getPackageName())) list.add(new AppInfo(ri.loadLabel(getPackageManager()).toString(),pkg));
+    private void manageMappings() {
+        ArrayList<AppInfo> apps = getApps();
+        if(apps.isEmpty()){ Toast.makeText(this,"No launchable apps found.",Toast.LENGTH_SHORT).show(); return; }
+        String[] names = new String[apps.size()];
+        for(int i=0;i<apps.size();i++) names[i]=apps.get(i).label;
+        String[] choices = new String[gestureNames.length];
+        for(int i=0;i<choices.length;i++) {
+            String mapped=appLabels.get(i);
+            choices[i]=gestureNames[i]+"  →  "+(mapped==null?"Not assigned":mapped);
         }
-        Collections.sort(list,(a,b)->a.label.compareToIgnoreCase(b.label)); return list;
+        new AlertDialog.Builder(this).setTitle("Choose a gesture to configure").setItems(choices,(d,which)->{
+            new AlertDialog.Builder(this).setTitle("Select app for "+gestureNames[which])
+                .setItems(names,(dd,index)->{
+                    mappings.put(which,apps.get(index).pkg);
+                    appLabels.put(which,apps.get(index).label);
+                    saveMappings(); refreshMappingSummary();
+                    Toast.makeText(this,gestureNames[which]+" mapped to "+apps.get(index).label,Toast.LENGTH_SHORT).show();
+                }).setNegativeButton("Cancel",null).show();
+        }).setNeutralButton("Clear all mappings",(d,w)->{
+            mappings.clear(); appLabels.clear(); saveMappings(); refreshMappingSummary();
+        }).setNegativeButton("Close",null).show();
     }
-    void launch(String pkg){ Intent i=getPackageManager().getLaunchIntentForPackage(pkg); if(i!=null)startActivity(i); }
 
-    void manageMappings(){
-        ArrayList<AppInfo> apps=getApps(); String[] labels=new String[apps.size()]; for(int i=0;i<apps.size();i++)labels[i]=apps.get(i).label;
-        EditText letter=new EditText(this); letter.setHint("One letter (A-Z)"); letter.setSingleLine();
-        letter.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1)});
-        new AlertDialog.Builder(this).setTitle("Add / change mapping").setMessage("Enter a letter, then choose an installed app.")
-            .setView(letter).setPositiveButton("Choose app",(d,w)->{
-                String key=letter.getText().toString().trim().toUpperCase(Locale.ROOT);
-                if(key.isEmpty())return;
-                new AlertDialog.Builder(this).setTitle("Map "+key+" to").setItems(labels,(dd,which)->{
-                    mappings.put(key,apps.get(which).pkg); saveMappings(); Toast.makeText(this,"Mapping saved",Toast.LENGTH_SHORT).show();
-                }).show();
-            }).setNeutralButton("View mappings",(d,w)->{
-                StringBuilder s=new StringBuilder(); for(String k:mappings.keySet())s.append(k).append(" → ").append(mappings.get(k)).append("\n");
-                new AlertDialog.Builder(this).setTitle("Saved mappings").setMessage(s.length()==0?"No custom mappings yet.":s.toString()).setPositiveButton("OK",null).show();
-            }).setNegativeButton("Cancel",null).show();
+    private void refreshMappingSummary() {
+        if(root==null)return;
+        StringBuilder s=new StringBuilder("Mappings: ");
+        if(mappings.isEmpty()) s.append("none configured");
+        else for(int i=0;i<6;i++) if(mappings.containsKey(i)) s.append("\n").append(gestureNames[i]).append(" → ").append(appLabels.get(i)==null?mappings.get(i):appLabels.get(i));
+        // The status area is reserved for live recognition; the summary remains in the screen subtitle.
+        status.setText(mappings.isEmpty()?"Camera ready — configure a gesture below":"Camera ready — "+mappings.size()+" gesture(s) configured");
     }
-    void loadMappings(){
-        try { String raw=getSharedPreferences(PREF,0).getString("data","{}"); JSONObject o=new JSONObject(raw); Iterator<String> it=o.keys(); while(it.hasNext()){String k=it.next();mappings.put(k,o.getString(k));} } catch(Exception ignored){}
+
+    private static class AppInfo { String label,pkg; AppInfo(String l,String p){label=l;pkg=p;} }
+    private ArrayList<AppInfo> getApps() {
+        ArrayList<AppInfo> out=new ArrayList<>();
+        Intent query=new Intent(Intent.ACTION_MAIN); query.addCategory(Intent.CATEGORY_LAUNCHER);
+        for(android.content.pm.ResolveInfo r:getPackageManager().queryIntentActivities(query,0)) {
+            String pkg=r.activityInfo.packageName;
+            if(!pkg.equals(getPackageName())) out.add(new AppInfo(r.loadLabel(getPackageManager()).toString(),pkg));
+        }
+        Collections.sort(out,(a,b)->a.label.compareToIgnoreCase(b.label)); return out;
     }
-    void saveMappings(){ try { getSharedPreferences(PREF,0).edit().putString("data",new JSONObject(mappings).toString()).apply(); } catch(Exception ignored){} }
-    void toggleOverlay(){
-        if(!Settings.canDrawOverlays(this)){ Intent i=new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:"+getPackageName())); startActivity(i); Toast.makeText(this,"Allow Display over other apps, then return and tap again.",Toast.LENGTH_LONG).show(); return; }
-        Intent i=new Intent(this,FloatingButtonService.class);
-        if(FloatingButtonService.running) stopService(i); else startService(i);
-        Toast.makeText(this,FloatingButtonService.running?"Floating button stopped":"Floating button started",Toast.LENGTH_SHORT).show();
+
+    private void loadMappings() {
+        try {
+            JSONObject data=new JSONObject(getSharedPreferences(PREF,0).getString("map","{}"));
+            Iterator<String> keys=data.keys();
+            while(keys.hasNext()) {
+                String k=keys.next(); int id=Integer.parseInt(k); String pkg=data.getString(k);
+                mappings.put(id,pkg);
+                try { android.content.pm.ApplicationInfo ai=getPackageManager().getApplicationInfo(pkg,0); appLabels.put(id,getPackageManager().getApplicationLabel(ai).toString()); }
+                catch(Exception ignored) { appLabels.put(id,pkg); }
+            }
+        } catch(Exception ignored) {}
+    }
+    private void saveMappings() {
+        try { JSONObject data=new JSONObject(); for(Integer k:mappings.keySet())data.put(String.valueOf(k),mappings.get(k)); getSharedPreferences(PREF,0).edit().putString("map",data.toString()).apply(); }
+        catch(Exception ignored) {}
+    }
+
+    private void startCamera() {
+        if(cameraStarted || isFinishing())return;
+        try {
+            BaseOptions base=BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build();
+            HandLandmarker.HandLandmarkerOptions options=HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(1).build();
+            landmarker=HandLandmarker.createFromOptions(this,options);
+        } catch(Exception e) {
+            status.setText("Hand model could not start: "+e.getMessage()); return;
+        }
+        ListenableFuture<ProcessCameraProvider> future=ProcessCameraProvider.getInstance(this);
+        future.addListener(()->{
+            try {
+                ProcessCameraProvider provider=future.get();
+                Preview cameraPreview=new Preview.Builder().build(); cameraPreview.setSurfaceProvider(preview.getSurfaceProvider());
+                ImageAnalysis analysis=new ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
+                analysis.setAnalyzer(cameraExecutor,this::analyzeFrame);
+                provider.unbindAll();
+                provider.bindToLifecycle(this,CameraSelector.DEFAULT_FRONT_CAMERA,cameraPreview,analysis);
+                cameraStarted=true; status.setText("Camera active — show 0 to 5 fingers");
+            } catch(Exception e) { status.setText("Camera error: "+e.getMessage()); }
+        },ContextCompat.getMainExecutor(this));
+    }
+
+    private void analyzeFrame(ImageProxy proxy) {
+        try {
+            if(landmarker==null || proxy.getImage()==null)return;
+            MPImage image=new MediaImageBuilder(proxy.getImage()).build();
+            ImageProcessingOptions processing=ImageProcessingOptions.builder()
+                .setRotationDegrees(proxy.getImageInfo().getRotationDegrees()).build();
+            HandLandmarkerResult result=landmarker.detectForVideo(image,processing,SystemClock.uptimeMillis());
+            if(result.landmarks().isEmpty()) { runOnUiThread(()->{candidate=-1;stableSince=0;triggered=false;status.setText("Show one hand to the camera");}); return; }
+            List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark> p=result.landmarks().get(0);
+            int count=countFingers(p);
+            long now=SystemClock.uptimeMillis();
+            runOnUiThread(()->{
+                status.setText("Detected: "+gestureNames[count]);
+                if(candidate!=count){candidate=count;stableSince=now;triggered=false;}
+                if(!triggered && now-stableSince>900 && now-lastTrigger>2500) {
+                    String pkg=mappings.get(count);
+                    if(pkg!=null) {
+                        triggered=true; lastTrigger=now;
+                        Intent launch=getPackageManager().getLaunchIntentForPackage(pkg);
+                        if(launch!=null){launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);startActivity(launch);}
+                        else Toast.makeText(this,"Selected app is no longer installed.",Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        } catch(Exception ignored) { }
+        finally { proxy.close(); }
+    }
+
+    private int countFingers(List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark> p) {
+        int count=0;
+        // In the front-camera preview, raised fingertips are above their PIP joints.
+        int[] tips={8,12,16,20}, pips={6,10,14,18};
+        for(int i=0;i<4;i++) if(p.get(tips[i]).y()<p.get(pips[i]).y()-0.025f)count++;
+        // Thumb is extended when its tip is sufficiently far from the thumb IP joint.
+        float thumbDx=Math.abs(p.get(4).x()-p.get(3).x());
+        if(thumbDx>0.055f)count++;
+        return Math.min(5,count);
+    }
+
+    private void stopCamera() {
+        try { ProcessCameraProvider.getInstance(this).get().unbindAll(); } catch(Exception ignored) {}
+        cameraStarted=false;
+        if(landmarker!=null){landmarker.close();landmarker=null;}
+    }
+    @Override protected void onResume(){super.onResume(); if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED && !cameraStarted && landmarker==null) startCamera();}
+    @Override protected void onPause(){stopCamera();super.onPause();}
+    @Override protected void onDestroy(){stopCamera();if(cameraExecutor!=null)cameraExecutor.shutdown();super.onDestroy();}
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request==CAMERA_PERMISSION && results.length>0 && results[0]==PackageManager.PERMISSION_GRANTED)startCamera();
+        else status.setText("Camera permission is required for hand detection.");
     }
 }
