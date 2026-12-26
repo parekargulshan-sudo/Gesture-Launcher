@@ -11,6 +11,7 @@ import android.graphics.Color;
 import android.view.Gravity;
 import android.widget.*;
 import androidx.annotation.NonNull;
+import androidx.activity.ComponentActivity;
 import androidx.camera.core.*;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
@@ -29,7 +30,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
     private static final int CAMERA_PERMISSION = 41;
     private final String[] gestureNames = {"Fist (0)", "1 finger", "2 fingers", "3 fingers", "4 fingers", "5 fingers"};
     private final Map<Integer,String> mappings = new LinkedHashMap<>();
